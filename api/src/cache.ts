@@ -55,8 +55,25 @@ export function getCache(): {
 	const store = env.CACHE_STORE as Store;
 
 	if (env.CACHE_ENABLED && cache === null) {
-		cache = getKeyvInstance(store, env.CACHE_TTL);
-		cache.on('error', (err) => logger.warn(err, `[cache] ${err}`));
+		const dataCache = getKeyvInstance(store, env.CACHE_TTL);
+		dataCache.on('error', (err) => logger.warn(err, `[cache] ${err}`));
+
+		// A purge that runs while Redis is down is lost: Keyv reports the failure
+		// but the write still succeeds, so the stale entries stay until the TTL
+		// ends. Purge again once the cache store is reachable, so a missed purge
+		// (or entries restored from a stale snapshot) cannot survive a restart.
+		if (store === 'redis' && env.CACHE_AUTO_PURGE) {
+			const redisClient = getCacheRedisClient(dataCache);
+
+			if (redisClient) {
+				registerCacheReconnectPurge(redisClient, async () => {
+					await dataCache.clear();
+					logger.info('[cache] Data cache purged after Redis (re)connected');
+				});
+			}
+		}
+
+		cache = dataCache;
 	}
 
 	if (systemCache === null) {
@@ -80,6 +97,79 @@ export function getCache(): {
 	}
 
 	return { cache, systemCache, deploymentCache, localSchemaCache, lockCache };
+}
+
+/**
+ * The subset of the Redis client surface this module listens to. Keyv's Redis
+ * store keeps its own client, so the cache cannot reuse the shared one.
+ */
+export interface CacheRedisClient {
+	on(event: 'ready' | 'close' | 'end' | 'error', listener: (...args: any[]) => void): unknown;
+	status?: string | undefined;
+}
+
+function getCacheRedisClient(cache: Keyv): CacheRedisClient | null {
+	const store = cache.store as { redis?: CacheRedisClient | undefined } | undefined;
+	return store?.redis ?? null;
+}
+
+// Shortest gap between two reconnect purges. A purge clears everything the
+// snapshot could have restored, so a second one moments later has nothing
+// stale left to remove; waiting avoids a purge storm on a flapping connection.
+const RECONNECT_PURGE_MIN_INTERVAL = 5000;
+
+/**
+ * Purge the data cache when its Redis connection first comes up and whenever
+ * it comes back after a drop.
+ *
+ * The first connection covers startup: Redis may have restarted from a
+ * snapshot taken before the last purge, so entries that should be gone are
+ * back. Later connections only purge when a drop was actually seen, so a
+ * healthy connection that re-emits `ready` does not keep clearing the cache.
+ * A purge already in flight is not started twice, and a failed purge is
+ * retried on the next reconnect.
+ */
+export function registerCacheReconnectPurge(client: CacheRedisClient, purge: () => Promise<void>): void {
+	let firstConnection = true;
+	let sawDisconnect = false;
+	let purgeRunning: Promise<void> | null = null;
+	let lastPurgeAt = 0;
+
+	const markDisconnected = () => {
+		sawDisconnect = true;
+	};
+
+	client.on('close', markDisconnected);
+	client.on('end', markDisconnected);
+	client.on('error', markDisconnected);
+
+	const onReady = () => {
+		if (!firstConnection && !sawDisconnect) return;
+		if (purgeRunning) return;
+		if (Date.now() - lastPurgeAt < RECONNECT_PURGE_MIN_INTERVAL) return;
+
+		firstConnection = false;
+		sawDisconnect = false;
+		lastPurgeAt = Date.now();
+
+		purgeRunning = purge()
+			.catch(() => {
+				// The failure is already reported through the cache error handler.
+				// Try again on the next reconnect instead of leaving stale entries.
+				sawDisconnect = true;
+			})
+			.finally(() => {
+				purgeRunning = null;
+			});
+	};
+
+	client.on('ready', onReady);
+
+	// A client that is already connected when this runs never emits another
+	// `ready`, so treat it as a fresh connection.
+	if (client.status === 'ready') {
+		onReady();
+	}
 }
 
 export async function flushCaches(forced?: boolean): Promise<void> {
