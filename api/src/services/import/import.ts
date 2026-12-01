@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import type { Readable, Writable } from 'node:stream';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { useEnv } from '@directus/env';
 import {
@@ -487,7 +488,25 @@ export class ImportService {
 						reject(new Error('Error while reading import data from temporary file', { cause: error }));
 					});
 
-					streams.push(fileReadStream);
+					// Papa decodes each incoming Buffer on its own, so a multi-byte character split
+					// across two 64 KiB file reads comes out as replacement characters. Decode the
+					// bytes to text first, holding a trailing partial character until its
+					// remaining bytes arrive in the next chunk.
+					const textDecoder = new TextDecoder();
+
+					const decodeStream = new Transform({
+						transform(chunk: Buffer, _encoding, callback) {
+							callback(null, textDecoder.decode(chunk, { stream: true }));
+						},
+						flush(callback) {
+							callback(null, textDecoder.decode());
+						},
+					}).on('error', (error) => {
+						cleanup();
+						reject(new Error('Error while decoding import data', { cause: error }));
+					});
+
+					streams.push(fileReadStream, decodeStream);
 
 					const parseStream = Papa.parse(Papa.NODE_STREAM_INPUT, {
 						header: true,
@@ -510,6 +529,7 @@ export class ImportService {
 					});
 
 					fileReadStream
+						.pipe(decodeStream)
 						.pipe(parseStream)
 						.on('data', (obj: Record<string, unknown>) => {
 							rowNumber++;
@@ -573,7 +593,8 @@ export class ImportService {
 
 					timeout = setTimeout(() => {
 						saveQueue.kill();
-						destroyPipedStream(parseStream, fileReadStream);
+						fileReadStream.unpipe(decodeStream);
+						destroyPipedStream(parseStream, decodeStream);
 						// destroyPipedStream drains the pipe but leaves the temp file; cleanup() closes and removes it.
 						cleanup();
 						reject(new TimeoutError({ category: 'Import', duration }));

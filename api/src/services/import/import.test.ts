@@ -550,6 +550,56 @@ describe('ImportService', () => {
 			expect(row['toString']).toEqual({ call: 'boom' });
 		});
 
+		test('keeps a multi-byte character split across the 64 KB read boundary intact', async () => {
+			// A real upsert round-trips to the database, so model that here: an
+			// instantly-resolving mock would let the save queue drain before the
+			// parser emits its end event.
+			const mockUpsertOne = vi.fn().mockImplementation(async () => {
+				await setTimeout(10);
+				return { id: 1 };
+			});
+
+			vi.mocked(getService).mockReturnValue({
+				upsertOne: mockUpsertOne,
+			} as any);
+
+			// createReadStream reads the spooled file in 64 KiB chunks. Place a 3-byte
+			// euro sign so its first byte lands at the end of one chunk and the other
+			// two bytes at the start of the next, at both the 64 KiB and 128 KiB marks.
+			const header = 'id,note\n';
+			const firstRowPrefix = '1,';
+			const firstRowPadding = 'a'.repeat(65535 - Buffer.byteLength(header + firstRowPrefix));
+			const secondRowPrefix = '2048,';
+			const secondRowStart = Buffer.byteLength(header + firstRowPrefix + firstRowPadding + '€end\n');
+			const secondRowPadding = 'a'.repeat(131071 - secondRowStart - Buffer.byteLength(secondRowPrefix));
+
+			const csvData = Buffer.concat([
+				Buffer.from(header + firstRowPrefix + firstRowPadding + '€end\n', 'utf-8'),
+				Buffer.from(secondRowPrefix + secondRowPadding + '€end\n', 'utf-8'),
+				Buffer.from('3,plain\n', 'utf-8'),
+			]);
+
+			expect(csvData.indexOf('€', 65530)).toBe(65535);
+			expect(csvData.indexOf('€', 131066)).toBe(131071);
+
+			const stream = Readable.from([csvData]);
+
+			await service.importCSV('test_collection', stream);
+
+			expect(mockUpsertOne).toHaveBeenCalledTimes(3);
+
+			const firstRow = mockUpsertOne.mock.calls[0]![0] as Record<string, unknown>;
+			expect(firstRow['id']).toBe('1');
+			expect(firstRow['note']).toBe(`${firstRowPadding}€end`);
+
+			const secondRow = mockUpsertOne.mock.calls[1]![0] as Record<string, unknown>;
+			expect(secondRow['id']).toBe('2048');
+			expect(secondRow['note']).toBe(`${secondRowPadding}€end`);
+
+			const thirdRow = mockUpsertOne.mock.calls[2]![0] as Record<string, unknown>;
+			expect(thirdRow).toEqual({ id: '3', note: 'plain' });
+		});
+
 		test('stops at MAX_IMPORT_ERRORS', async () => {
 			let callCount = 0;
 
